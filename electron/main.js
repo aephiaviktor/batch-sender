@@ -24,6 +24,7 @@ const {
 } = require('../lib/local-store');
 const { planBatchTransactions } = require('../lib/planner');
 const { getSenderProfile } = require('../lib/profiles');
+const { chooseRpcConnection, withTimeout } = require('../lib/rpc-fallback');
 const { buildWindowsInstallerScript } = require('../lib/updater');
 
 const APP_NAME = 'Batch Sender';
@@ -257,12 +258,14 @@ async function getProfileContext(profileId) {
   } catch {
     throw new Error(`${profile.name} public address is invalid.`);
   }
-  return { profile, config, owner, connection: createConnection(config.rpcUrl) };
+  const rpc = await chooseRpcConnection({ rpcUrl: config.rpcUrl, createConnection });
+  return { profile, config, owner, connection: rpc.connection, rpc };
 }
 
 async function refreshBalances(profileId) {
-  const { owner, connection } = await getProfileContext(profileId);
-  return getEligibleBalances(connection, owner);
+  const { owner, connection, rpc } = await getProfileContext(profileId);
+  const balances = await withTimeout(getEligibleBalances(connection, owner), 30_000, 'Balance refresh');
+  return { balances, rpc };
 }
 
 function normalizeBatchRequest(payload) {
@@ -298,7 +301,7 @@ function planFingerprint(execution) {
 
 async function prepareBatch(rawPayload) {
   const request = normalizeBatchRequest(rawPayload);
-  const { profile, config, owner, connection } = await getProfileContext(request.profileId);
+  const { profile, config, owner, connection, rpc } = await getProfileContext(request.profileId);
   let recipient;
   try {
     recipient = new PublicKey(request.recipient);
@@ -331,14 +334,15 @@ async function prepareBatch(rawPayload) {
 
   const plan = await planBatchTransactions({ connection, owner, recipient, transfers });
   const senderSolLamports = await connection.getBalance(owner, 'confirmed');
-  const execution = { request, profile, config, owner, recipient, connection, transfers, plan, senderSolLamports };
+  const execution = { request, profile, config, owner, recipient, connection, rpc, transfers, plan, senderSolLamports };
   return execution;
 }
 
 function publicPreview(execution) {
-  const { profile, owner, recipient, transfers, plan, senderSolLamports } = execution;
+  const { profile, owner, recipient, rpc, transfers, plan, senderSolLamports } = execution;
   return {
     ok: true,
+    rpc: { source: rpc.source, reason: rpc.reason, slot: rpc.slot },
     sender: { id: profile.id, name: profile.name, kind: profile.kind, address: owner.toBase58() },
     recipient: recipient.toBase58(),
     feePayer: owner.toBase58(),
@@ -547,6 +551,7 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
     remainingCount: execution.plan.transactionCount - results.length,
     recipient: execution.recipient.toBase58(),
     sender: execution.owner.toBase58(),
+    rpc: { source: execution.rpc.source, reason: execution.rpc.reason, slot: execution.rpc.slot },
   };
 }
 
@@ -561,10 +566,15 @@ function safeResult(handler) {
 }
 
 ipcMain.handle('batch:get-state', safeResult(getState));
-ipcMain.handle('batch:get-balances', safeResult(async (payload) => ({
-  ok: true,
-  balances: await requireValidAephiaKey().then(() => refreshBalances(payload.profileId)),
-})));
+ipcMain.handle('batch:get-balances', safeResult(async (payload) => {
+  await requireValidAephiaKey();
+  const result = await refreshBalances(payload.profileId);
+  return {
+    ok: true,
+    balances: result.balances,
+    rpc: { source: result.rpc.source, reason: result.rpc.reason, slot: result.rpc.slot },
+  };
+}));
 ipcMain.handle('batch:save-recipient', safeResult(async (payload) => ({
   ok: true,
   recipients: await saveRecipient(app.getPath('userData'), payload),

@@ -314,7 +314,10 @@ async function loadBalances() {
     els.status.textContent = result?.message || 'Balance refresh failed.';
   } else {
     state.balances = result.balances || [];
-    els.status.textContent = `Loaded ${state.balances.length} eligible balance${state.balances.length === 1 ? '' : 's'}.`;
+    const rpcNotice = result.rpc?.source === 'public-fallback'
+      ? ` Public RPC fallback active: ${result.rpc.reason || 'configured RPC unavailable or stale'}`
+      : ' Configured RPC active.';
+    els.status.textContent = `Loaded ${state.balances.length} eligible balance${state.balances.length === 1 ? '' : 's'}.${rpcNotice}`;
   }
   renderBalances();
 }
@@ -357,6 +360,7 @@ function showPreview(result) {
     ['Sender address', result.sender.address],
     ['Recipient', result.recipient],
     ['Fee payer', result.feePayer],
+    ['RPC route', result.rpc?.source === 'public-fallback' ? 'Public RPC fallback' : 'Configured RPC'],
     ['Transactions', String(result.plan.transactionCount)],
     ['Instructions', String(result.plan.instructionCount)],
     ['Estimated cost', formatSol(result.plan.estimatedTotalLamports)],
@@ -389,11 +393,14 @@ function showPreview(result) {
 
   const signerReady = result.sender.kind === 'ledger' || Boolean(state.hotWallets[result.sender.id]?.configured);
   els.previewNotice.classList.toggle('error', !result.plan.hasEnoughSol || !signerReady);
+  const rpcNotice = result.rpc?.source === 'public-fallback'
+    ? ` Public RPC fallback is active because: ${result.rpc.reason || 'the configured RPC was unavailable or stale'}`
+    : '';
   els.previewNotice.textContent = !signerReady
     ? 'The selected hot wallet has no protected secret key.'
     : result.plan.hasEnoughSol
-      ? result.notice
-      : `Insufficient SOL for the estimated ${formatSol(result.plan.estimatedTotalLamports)} cost. ${result.notice}`;
+      ? `${result.notice}${rpcNotice}`
+      : `Insufficient SOL for the estimated ${formatSol(result.plan.estimatedTotalLamports)} cost. ${result.notice}${rpcNotice}`;
   els.confirmSend.hidden = false;
   els.confirmSend.textContent = 'Confirm & send';
   els.confirmSend.disabled = !signerReady || !result.plan.hasEnoughSol;
@@ -408,6 +415,10 @@ function renderSendResult(result) {
   heading.textContent = result.status === 'confirmed' ? 'Batch confirmed' : 'Batch needs attention';
   heading.className = result.status === 'confirmed' ? 'result-confirmed' : 'result-failed';
   els.previewContent.appendChild(heading);
+  appendReviewRows(els.previewContent, 'RPC route', [[
+    result.rpc?.source === 'public-fallback' ? 'Public RPC fallback' : 'Configured RPC',
+    result.rpc?.reason || 'Active',
+  ]]);
   appendReviewRows(els.previewContent, 'Transaction results', result.results.flatMap((row) => [
     [`Transaction ${row.index}: ${row.status}`, row.signature || 'No signature'],
     [`Transaction ${row.index} details`, row.message || 'No additional details'],
