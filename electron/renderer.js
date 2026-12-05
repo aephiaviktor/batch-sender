@@ -520,7 +520,7 @@ async function installUpdate() {
   els.installUpdate.disabled = true;
   els.closeUpdate.disabled = true;
   els.cancelUpdate.disabled = true;
-  els.updateMessage.textContent = 'Downloading from GitHub and installing dependencies…';
+  els.updateMessage.textContent = 'Downloading and preparing the update from GitHub…';
   const result = await window.batchSender.installUpdate();
   if (!result?.ok) {
     els.updateMessage.classList.add('error');
@@ -528,7 +528,7 @@ async function installUpdate() {
     els.closeUpdate.disabled = false;
     els.cancelUpdate.disabled = false;
   } else {
-    els.updateMessage.textContent = 'Update installed. Restarting Batch Sender…';
+    els.updateMessage.textContent = 'Update ready. Batch Sender will close while the installer applies it…';
   }
 }
 

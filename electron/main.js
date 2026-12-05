@@ -25,12 +25,13 @@ const {
 const { planBatchTransactions } = require('../lib/planner');
 const { getSenderProfile } = require('../lib/profiles');
 const { chooseRpcConnection, withTimeout } = require('../lib/rpc-fallback');
-const { buildWindowsInstallerScript } = require('../lib/updater');
+const { buildWindowsInstallerScript, isNewerVersion, sameLockedDependencies, waitForInstallerReady } = require('../lib/updater');
 
 const APP_NAME = 'Batch Sender';
 const PREVIEW_TTL_MS = 5 * 60 * 1000;
 const previewSessions = new Map();
 let mainWindow;
+let updateInProgress = false;
 let aephiaValidation = { checkedAt: 0, valid: false, message: 'Aephia API key is required.' };
 const execFileAsync = promisify(execFile);
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -151,19 +152,28 @@ async function checkForUpdates() {
   const current = require('../package.json').version;
   const latest = String(remotePackage?.version || '').trim();
   if (!/^\d+\.\d+\.\d+$/.test(latest)) throw new Error('Public GitHub package version is invalid.');
-  const toParts = (version) => version.split('.').map(Number);
-  const [a, b] = [toParts(latest), toParts(current)];
-  const updateAvailable = a.some((part, index) => part !== b[index] && a.slice(0, index).every((value, earlier) => value === b[earlier]) && part > b[index]);
-  return { ok: true, updateAvailable, current, latest };
+  return { ok: true, updateAvailable: isNewerVersion(latest, current), current, latest };
 }
 
-async function installUpdate() {
+async function canKeepWindowsDependencies(sourcePath) {
+  try {
+    const [currentLock, nextLock] = await Promise.all([
+      fs.readFile(path.join(APP_ROOT, 'package-lock.json'), 'utf8'),
+      fs.readFile(path.join(sourcePath, 'package-lock.json'), 'utf8'),
+      fs.access(path.join(APP_ROOT, 'node_modules', 'electron', 'dist', 'electron.exe')),
+    ]);
+    return sameLockedDependencies(JSON.parse(currentLock), JSON.parse(nextLock));
+  } catch {
+    return false;
+  }
+}
+
+async function installUpdateFromArchive(stagingPath) {
   const response = await fetch(`${GITHUB_MAIN_ARCHIVE_URL}?t=${Date.now()}`, {
     headers: { 'User-Agent': 'batch-sender-updater' },
   });
   if (!response.ok) throw new Error(`Public GitHub archive download failed: HTTP ${response.status}.`);
 
-  const stagingPath = await fs.mkdtemp(path.join(app.getPath('temp'), 'batch-sender-update-'));
   const archivePath = path.join(stagingPath, 'main.tar.gz');
   await fs.writeFile(archivePath, Buffer.from(await response.arrayBuffer()));
   await runCommand('tar', ['-xzf', archivePath, '-C', stagingPath], stagingPath);
@@ -172,35 +182,47 @@ async function installUpdate() {
   if (!sourceEntry) throw new Error('The downloaded GitHub archive did not contain an app folder.');
   const sourcePath = path.join(stagingPath, sourceEntry.name);
   const sourcePackage = JSON.parse(await fs.readFile(path.join(sourcePath, 'package.json'), 'utf8'));
-  if (!/^\d+\.\d+\.\d+$/.test(String(sourcePackage?.version || ''))) {
+  const expectedVersion = String(sourcePackage?.version || '');
+  if (!/^\d+\.\d+\.\d+$/.test(expectedVersion)) {
     throw new Error('The downloaded GitHub archive has an invalid package version.');
+  }
+  if (!isNewerVersion(expectedVersion, require('../package.json').version)) {
+    throw new Error('The downloaded GitHub archive is not newer than this installation. Check for updates again.');
   }
 
   if (process.platform === 'win32') {
-    await runCommand('npm', ['ci'], sourcePath, 10 * 60 * 1000);
-    await runCommand('node', [path.join(sourcePath, 'node_modules', 'electron', 'install.js')], sourcePath, 10 * 60 * 1000);
-    const stagedElectronPath = path.join(sourcePath, 'node_modules', 'electron', 'dist', 'electron.exe');
-    try {
-      await fs.access(stagedElectronPath);
-    } catch {
-      throw new Error('Electron binary installation did not produce electron.exe.');
+    const replaceDependencies = !(await canKeepWindowsDependencies(sourcePath));
+    if (replaceDependencies) {
+      await runCommand('npm', ['ci'], sourcePath, 10 * 60 * 1000);
+      await runCommand('node', [path.join(sourcePath, 'node_modules', 'electron', 'install.js')], sourcePath, 10 * 60 * 1000);
+      const stagedElectronPath = path.join(sourcePath, 'node_modules', 'electron', 'dist', 'electron.exe');
+      try {
+        await fs.access(stagedElectronPath);
+      } catch {
+        throw new Error('Electron binary installation did not produce electron.exe.');
+      }
     }
     const scriptPath = path.join(stagingPath, 'install-update.ps1');
+    const logPath = path.join(app.getPath('userData'), 'updater.log');
+    const readyPath = path.join(stagingPath, 'installer.ready');
     const script = buildWindowsInstallerScript({
       sourcePath,
       destinationPath: APP_ROOT,
       stagingPath,
-      logPath: path.join(app.getPath('userData'), 'updater.log'),
+      logPath,
+      readyPath,
       parentPid: process.pid,
-      expectedVersion: String(sourcePackage.version),
+      expectedVersion,
+      replaceDependencies,
     });
-    await fs.writeFile(scriptPath, script, 'utf8');
-    const helper = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+    await fs.writeFile(scriptPath, `\uFEFF${script}`, 'utf8');
+    const helper = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
       cwd: stagingPath,
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
     });
+    await waitForInstallerReady(helper, readyPath, logPath);
     helper.unref();
   } else {
     const shellQuote = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`;
@@ -210,7 +232,21 @@ async function installUpdate() {
     const helper = spawn('/bin/sh', [scriptPath], { cwd: stagingPath, detached: true, stdio: 'ignore' });
     helper.unref();
   }
-  setImmediate(() => app.exit(0));
+}
+
+async function installUpdate() {
+  if (updateInProgress) throw new Error('An update is already in progress.');
+  updateInProgress = true;
+  let stagingPath;
+  try {
+    stagingPath = await fs.mkdtemp(path.join(app.getPath('temp'), 'batch-sender-update-'));
+    await installUpdateFromArchive(stagingPath);
+  } catch (error) {
+    if (stagingPath) await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => undefined);
+    updateInProgress = false;
+    throw error;
+  }
+  setImmediate(() => app.quit());
   return { ok: true, restarting: true };
 }
 
