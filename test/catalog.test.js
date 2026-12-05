@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { TOKEN_BY_MINT, TOKEN_CATALOG } = require('../lib/catalog');
 
-test('catalog contains every GM Market Bot asset group', () => {
+test('catalog contains the supported asset groups', () => {
   const counts = TOKEN_CATALOG.reduce((result, token) => {
     result[token.group] = (result[token.group] || 0) + 1;
     return result;
@@ -16,8 +16,9 @@ test('catalog contains every GM Market Bot asset group', () => {
     ships: 60,
     'crew-packs': 7,
     'ship-parts': 58,
+    'claim-stakes': 5,
   });
-  assert.equal(TOKEN_CATALOG.length, 162);
+  assert.equal(TOKEN_CATALOG.length, 167);
 });
 
 test('catalog mints are unique and indexed', () => {

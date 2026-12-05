@@ -257,6 +257,7 @@ function renderBalances() {
         'crew-packs': 'Crew packs',
         ships: 'Ships',
         'ship-parts': 'Ship parts',
+        'claim-stakes': 'Claim Stakes',
       })[balance.group] || balance.group;
       groupRow.appendChild(cell);
       els.tokenRows.appendChild(groupRow);

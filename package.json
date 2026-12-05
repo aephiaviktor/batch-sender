@@ -1,6 +1,6 @@
 {
   "name": "batch-sender",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "private": true,
   "description": "Batch sender for supported Star Atlas assets",
   "main": "electron/main.js",
