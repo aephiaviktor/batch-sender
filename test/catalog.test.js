@@ -12,13 +12,13 @@ test('catalog contains the supported asset groups', () => {
 
   assert.deepEqual(counts, {
     raw: 12,
-    components: 25,
+    components: 26,
     ships: 60,
     'crew-packs': 7,
     'ship-parts': 58,
     'claim-stakes': 5,
   });
-  assert.equal(TOKEN_CATALOG.length, 167);
+  assert.equal(TOKEN_CATALOG.length, 168);
 });
 
 test('catalog mints are unique and indexed', () => {
