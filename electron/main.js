@@ -26,7 +26,7 @@ const { cardName, listCrew, selectCrew, crewReader, planCrew, simulateCrew } = r
 const { planBatchTransactions } = require('../lib/planner');
 const { getSenderProfile } = require('../lib/profiles');
 const { chooseRpcConnection, withTimeout } = require('../lib/rpc-fallback');
-const { buildWindowsInstallerScript, isNewerVersion, sameLockedDependencies, waitForInstallerReady } = require('../lib/updater');
+const { isNewerVersion, sameLockedDependencies, startWindowsInstaller } = require('../lib/updater');
 
 const APP_NAME = 'Batch Sender';
 const PREVIEW_TTL_MS = 5 * 60 * 1000;
@@ -203,28 +203,18 @@ async function installUpdateFromArchive(stagingPath) {
         throw new Error('Electron binary installation did not produce electron.exe.');
       }
     }
-    const scriptPath = path.join(stagingPath, 'install-update.ps1');
-    const logPath = path.join(app.getPath('userData'), 'updater.log');
-    const readyPath = path.join(stagingPath, 'installer.ready');
-    const script = buildWindowsInstallerScript({
+    // A runtime outside node_modules must perform updates that replace Electron itself.
+    const runtime = replaceDependencies ? 'node' : process.execPath;
+    await startWindowsInstaller({
       sourcePath,
       destinationPath: APP_ROOT,
       stagingPath,
-      logPath,
-      readyPath,
+      logPath: path.join(app.getPath('userData'), 'updater.log'),
+      readyPath: path.join(stagingPath, 'installer.ready'),
       parentPid: process.pid,
       expectedVersion,
       replaceDependencies,
-    });
-    await fs.writeFile(scriptPath, `\uFEFF${script}`, 'utf8');
-    const helper = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
-      cwd: stagingPath,
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    await waitForInstallerReady(helper, readyPath, logPath);
-    helper.unref();
+    }, runtime);
   } else {
     const shellQuote = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`;
     const scriptPath = path.join(stagingPath, 'install-update.sh');
