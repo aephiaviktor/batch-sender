@@ -22,7 +22,6 @@ const {
   savePublicConfig,
   saveRecipient,
 } = require('../lib/local-store');
-const { cardName, listCrew, selectCrew, crewReader, planCrew, simulateCrew } = require('../lib/crew');
 const { planBatchTransactions } = require('../lib/planner');
 const { getSenderProfile } = require('../lib/profiles');
 const { chooseRpcConnection, withTimeout } = require('../lib/rpc-fallback');
@@ -40,6 +39,15 @@ const AEPHIA_VALIDATION_TTL_MS = 5 * 60 * 1000;
 const GITHUB_REPO = 'aephiaviktor/batch-sender';
 const GITHUB_PACKAGE_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/package.json`;
 const GITHUB_MAIN_ARCHIVE_URL = `https://codeload.github.com/${GITHUB_REPO}/tar.gz/refs/heads/main`;
+
+function loadCrew() {
+  try {
+    return require('../lib/crew');
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    throw new Error(`Crew dependencies are incomplete. Close Batch Sender and run "npm.cmd run repair" in "${APP_ROOT}", then reopen it. ${error.message.split('\n')[0]}`, { cause: error });
+  }
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -156,6 +164,14 @@ async function checkForUpdates() {
   return { ok: true, updateAvailable: isNewerVersion(latest, current), current, latest };
 }
 
+// Use a clean process so previously loaded modules cannot hide a missing installation.
+async function verifyCrewRuntime(directory) {
+  await execFileAsync(process.execPath, ['-e', "require('./lib/crew')"], {
+    cwd: directory, windowsHide: true, timeout: 30000,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  });
+}
+
 async function canKeepWindowsDependencies(sourcePath) {
   try {
     const [currentLock, nextLock] = await Promise.all([
@@ -163,7 +179,9 @@ async function canKeepWindowsDependencies(sourcePath) {
       fs.readFile(path.join(sourcePath, 'package-lock.json'), 'utf8'),
       fs.access(path.join(APP_ROOT, 'node_modules', 'electron', 'dist', 'electron.exe')),
     ]);
-    return sameLockedDependencies(JSON.parse(currentLock), JSON.parse(nextLock));
+    if (!sameLockedDependencies(JSON.parse(currentLock), JSON.parse(nextLock))) return false;
+    await verifyCrewRuntime(APP_ROOT);
+    return true;
   } catch {
     return false;
   }
@@ -194,7 +212,7 @@ async function installUpdateFromArchive(stagingPath) {
   if (process.platform === 'win32') {
     const replaceDependencies = !(await canKeepWindowsDependencies(sourcePath));
     if (replaceDependencies) {
-      await runCommand('npm', ['ci'], sourcePath, 10 * 60 * 1000);
+      await runCommand('npm', ['ci', '--include=dev'], sourcePath, 10 * 60 * 1000);
       await runCommand('node', [path.join(sourcePath, 'node_modules', 'electron', 'install.js')], sourcePath, 10 * 60 * 1000);
       const stagedElectronPath = path.join(sourcePath, 'node_modules', 'electron', 'dist', 'electron.exe');
       try {
@@ -202,6 +220,7 @@ async function installUpdateFromArchive(stagingPath) {
       } catch {
         throw new Error('Electron binary installation did not produce electron.exe.');
       }
+      await verifyCrewRuntime(sourcePath);
     }
     // A runtime outside node_modules must perform updates that replace Electron itself.
     const runtime = replaceDependencies ? 'node' : process.execPath;
@@ -342,6 +361,7 @@ async function prepareBatch(rawPayload) {
   if (recipient.equals(owner)) throw new Error('Sender and recipient must be different wallets.');
 
   if (request.assetType === 'crew') {
+    const { listCrew, selectCrew, crewReader, planCrew } = loadCrew();
     if (!PublicKey.isOnCurve(recipient.toBytes())) throw new Error('Choose a recipient wallet address for the crew.');
     const inventory = await listCrew(config.rpcUrl, owner.toBase58());
     const selected = selectCrew(inventory, request);
@@ -515,7 +535,7 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
     const recipient = new PublicKey(session.request.recipient);
     execution = { ...context, recipient, request: session.request, senderSolLamports: await context.connection.getBalance(context.owner, 'confirmed'),
       plan: { chunkGroups: session.crewChunks, transactionCount: session.crewChunks.length, estimatedTotalLamports: session.estimatedCost } };
-    readCrew = crewReader(context.connection, context.config.rpcUrl, context.owner, recipient);
+    readCrew = loadCrew().crewReader(context.connection, context.config.rpcUrl, context.owner, recipient);
   } else {
     onProgress('Re-fetching balances and rebuilding the approved batch…');
     execution = await prepareBatch(session.request);
@@ -544,7 +564,7 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
       for (const group of currentGroups) transaction.add(...group.instructions);
       if (readCrew) {
         onProgress(`Simulating crew transaction ${chunkNumber} of ${execution.plan.transactionCount}…`);
-        await simulateCrew(execution.connection, transaction);
+        await loadCrew().simulateCrew(execution.connection, transaction);
       }
       signed = await signPlannedTransaction(execution, transaction, ledgerPath, onProgress);
       ledgerPath = signed.ledgerPath || ledgerPath;
@@ -632,6 +652,7 @@ function safeResult(handler) {
 
 ipcMain.handle('batch:get-state', safeResult(getState));
 ipcMain.handle('batch:get-crew', safeResult(async (payload) => {
+  const { cardName, listCrew } = loadCrew();
   await requireValidAephiaKey();
   const { config, owner } = await getProfileContext(payload.profileId);
   const assets = await listCrew(config.rpcUrl, owner.toBase58());
