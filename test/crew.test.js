@@ -77,7 +77,7 @@ test('three nearby crew use one 1,202-byte packet; a fourth gets another simulat
       return { value: { err: null } };
     } };
   const plan = await planCrew(connection, owner, groups);
-  assert.deepEqual(sizes, [1202, 650]);
+  assert.deepEqual(sizes, [1202, 690]);
   assert.deepEqual(plan.chunks.map(c => c.sizeBytes), sizes);
   assert.equal(plan.networkFeeLamports, 10000);
   assert.equal(plan.transactionCount, 2);
@@ -126,4 +126,69 @@ test('large selections match proof addresses across search windows and disjoint 
   assert.deepEqual(result.flat().map(g => g.id).sort(), large.map(g => g.id).sort());
   const distinct = large.map((_, i) => makeGroup(i, 0));
   assert.deepEqual(packCrew(owner, distinct).map(chunk => chunk.length), Array(18).fill(2));
+});
+
+const computeFailure = { err: { InstructionError: [1, 'ProgramFailedToComplete'] },
+  logs: ['Program cmt failed: exceeded CUs meter at BPF instruction'] };
+
+function computeTestRpc(simulate) {
+  return {
+    getLatestBlockhash: async () => ({ blockhash: key(5).toBase58(), lastValidBlockHeight: 123 }),
+    getFeeForMessage: async () => ({ value: 5000 }),
+    simulateTransaction: async tx => {
+      assert.ok(tx.serialize().length <= 1232);
+      return { value: simulate(tx.message) };
+    },
+  };
+}
+
+test('fresh signing simulation raises compute and returns the same serialized message that passed', async () => {
+  const { ComputeBudgetProgram } = require('@solana/web3.js');
+  const { prepareReviewedCrew } = require('../lib/crew');
+  const pair = groups.slice(0, 2);
+  const ids = pair.map(g => g.id);
+  const limits = [];
+  let simulated;
+  const connection = computeTestRpc(message => {
+    const ix = message.compiledInstructions[0];
+    assert.ok(message.accountKeys[ix.programIdIndex].equals(ComputeBudgetProgram.programId));
+    const limit = Buffer.from(ix.data).readUInt32LE(1);
+    limits.push(limit);
+    simulated = message.serialize();
+    return limit < 1_000_000 ? computeFailure : { err: null };
+  });
+  const result = await prepareReviewedCrew(connection, owner, ids, async requested => {
+    assert.deepEqual(requested, ids);
+    return pair;
+  });
+  assert.deepEqual(limits, [800000, 1400000]);
+  assert.deepEqual(result.transaction.serializeMessage(), simulated);
+  assert.equal(result.blockhash.lastValidBlockHeight, 123);
+});
+
+test('preview splits a compute-exhausted tight triple and quotes the two successful chunks', async () => {
+  const triple = groups.slice(0, 3);
+  const connection = computeTestRpc(message =>
+    message.compiledInstructions.filter(ix => message.accountKeys[ix.programIdIndex].equals(PROGRAM_ID)).length === 3
+      ? computeFailure : { err: null });
+  const plan = await planCrew(connection, owner, triple);
+  assert.deepEqual(plan.chunkGroups, [triple.slice(0, 2), triple.slice(2)]);
+  assert.equal(plan.transactionCount, 2);
+  assert.equal(plan.instructionCount, 5);
+  assert.equal(plan.estimatedTotalLamports, 10000);
+});
+
+test('a late CU failure on a tight reviewed triple refreshes the same IDs without splitting', async () => {
+  const { prepareReviewedCrew } = require('../lib/crew');
+  const triple = groups.slice(0, 3);
+  const ids = triple.map(group => group.id);
+  let reads = 0;
+  const connection = computeTestRpc(() => reads === 1 ? computeFailure : { err: null });
+  const { transaction } = await prepareReviewedCrew(connection, owner, ids, async requested => {
+    assert.deepEqual(requested, ids);
+    reads++;
+    return triple;
+  });
+  assert.equal(reads, 2);
+  assert.equal(transaction.instructions.length, 3);
 });

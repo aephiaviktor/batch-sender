@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Keypair, PublicKey } = require('@solana/web3.js');
+const { ComputeBudgetProgram, Keypair, PublicKey } = require('@solana/web3.js');
 const { PROGRAM_ID } = require('@metaplex-foundation/mpl-bubblegum');
 const compression = require('@solana/spl-account-compression');
 const { CREW_COLLECTION } = require('../lib/crew');
@@ -49,7 +49,13 @@ test('a later crew ownership change stops signing and preserves the earlier conf
     getBalance: async () => 1e9,
     getLatestBlockhash: async () => ({ blockhash: tree.toBase58(), lastValidBlockHeight: 123 }),
     getFeeForMessage: async () => ({ value: 5000 }),
-    simulateTransaction: async (tx) => { events.push('simulate ' + tx.message.instructions.length); return { value: { err: null } }; },
+    simulateTransaction: async (tx) => {
+      const [budget, ...crew] = tx.message.compiledInstructions;
+      assert.ok(tx.message.accountKeys[budget.programIdIndex].equals(ComputeBudgetProgram.programId));
+      assert.ok(crew.every(ix => tx.message.accountKeys[ix.programIdIndex].equals(PROGRAM_ID)));
+      events.push('simulate ' + crew.length);
+      return { value: { err: null } };
+    },
     sendRawTransaction: async () => { events.push('broadcast'); return 'offline-signature'; },
     confirmTransaction: async () => {
       events.push('confirm');

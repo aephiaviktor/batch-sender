@@ -558,13 +558,16 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
     let signed;
     try {
       // Re-read exactly the approved IDs after the previous chunk confirms.
-      const currentGroups = readCrew ? await readCrew(groups.map(group => group.id)) : groups;
-      blockhash = await execution.connection.getLatestBlockhash('confirmed');
-      const transaction = new Transaction({ feePayer: execution.owner, recentBlockhash: blockhash.blockhash });
-      for (const group of currentGroups) transaction.add(...group.instructions);
+      let transaction;
       if (readCrew) {
         onProgress(`Simulating crew transaction ${chunkNumber} of ${execution.plan.transactionCount}…`);
-        await loadCrew().simulateCrew(execution.connection, transaction);
+        ({ transaction, blockhash } = await loadCrew().prepareReviewedCrew(
+          execution.connection, execution.owner, groups.map(group => group.id), readCrew,
+        ));
+      } else {
+        blockhash = await execution.connection.getLatestBlockhash('confirmed');
+        transaction = new Transaction({ feePayer: execution.owner, recentBlockhash: blockhash.blockhash });
+        for (const group of groups) transaction.add(...group.instructions);
       }
       signed = await signPlannedTransaction(execution, transaction, ledgerPath, onProgress);
       ledgerPath = signed.ledgerPath || ledgerPath;
