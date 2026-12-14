@@ -22,6 +22,7 @@ const {
   savePublicConfig,
   saveRecipient,
 } = require('../lib/local-store');
+const { cardName, listCrew, selectCrew, crewReader, planCrew, simulateCrew } = require('../lib/crew');
 const { planBatchTransactions } = require('../lib/planner');
 const { getSenderProfile } = require('../lib/profiles');
 const { chooseRpcConnection, withTimeout } = require('../lib/rpc-fallback');
@@ -305,6 +306,10 @@ async function refreshBalances(profileId) {
 }
 
 function normalizeBatchRequest(payload) {
+  if (payload?.assetType === 'crew') {
+    return { assetType: 'crew', profileId: String(payload.profileId || ''), recipient: String(payload.recipient || '').trim(),
+      crewIds: payload.crewIds, crewCount: payload.crewCount };
+  }
   const transfers = Array.isArray(payload?.transfers) ? payload.transfers : [];
   if (!transfers.length) throw new Error('Enter an amount for at least one token.');
   if (transfers.length > 50) throw new Error('A batch cannot contain more than 50 token rows.');
@@ -346,6 +351,17 @@ async function prepareBatch(rawPayload) {
   }
   if (recipient.equals(owner)) throw new Error('Sender and recipient must be different wallets.');
 
+  if (request.assetType === 'crew') {
+    if (!PublicKey.isOnCurve(recipient.toBytes())) throw new Error('Choose a recipient wallet address for the crew.');
+    const inventory = await listCrew(config.rpcUrl, owner.toBase58());
+    const selected = selectCrew(inventory, request);
+    const groups = await crewReader(connection, config.rpcUrl, owner, recipient)(selected);
+    const plan = await planCrew(connection, owner, groups);
+    const transfers = groups.map(group => ({ key: group.id, name: group.name, displayAmount: '1' }));
+    const senderSolLamports = await connection.getBalance(owner, 'confirmed');
+    return { request, profile, config, owner, recipient, connection, rpc, transfers, plan, senderSolLamports };
+  }
+
   const balances = await getEligibleBalances(connection, owner);
   const byKey = new Map(balances.map((row) => [row.key, row]));
   const transfers = request.transfers.map((requested) => {
@@ -382,6 +398,7 @@ function publicPreview(execution) {
     sender: { id: profile.id, name: profile.name, kind: profile.kind, address: owner.toBase58() },
     recipient: recipient.toBase58(),
     feePayer: owner.toBase58(),
+    assetType: execution.request.assetType || 'tokens',
     transfers: transfers.map(({ tokenAccounts, ...transfer }) => transfer),
     plan: {
       transactionCount: plan.transactionCount,
@@ -410,7 +427,11 @@ async function previewBatch(payload) {
   }
   previewSessions.set(previewId, {
     request: execution.request,
-    fingerprint: planFingerprint(execution),
+    owner: execution.owner.toBase58(),
+    crewChunks: execution.request.assetType === 'crew'
+      ? execution.plan.chunkGroups.map(chunk => chunk.map(({ id, name }) => ({ id, name }))) : null,
+    estimatedCost: execution.plan.estimatedTotalLamports,
+    fingerprint: execution.request.assetType === 'crew' ? null : planFingerprint(execution),
     expiresAt: now + PREVIEW_TTL_MS,
   });
   return { ...publicPreview(execution), previewId };
@@ -477,6 +498,7 @@ async function signPlannedTransaction(execution, transaction, ledgerPath, onProg
         await saveLedgerDerivationPath(app.getPath('userData'), execution.profile.id, matchedLedgerPath);
         onProgress(`Saved ${matchedLedgerPath} for future ${execution.profile.name} sends.`);
       },
+      execution.request?.assetType,
     );
     return { transaction: signed.transaction, ledgerPath: signed.ledgerPath };
   }
@@ -495,10 +517,21 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
     throw new Error('This preview has expired or was already used. Preview the batch again.');
   }
 
-  onProgress('Re-fetching balances and rebuilding the approved batch…');
-  const execution = await prepareBatch(session.request);
-  if (planFingerprint(execution) !== session.fingerprint) {
-    throw new Error('The balance, recipient ATA state, or transaction split changed. Preview the batch again before signing.');
+  let execution;
+  let readCrew;
+  if (session.crewChunks) {
+    const context = await getProfileContext(session.request.profileId);
+    if (context.owner.toBase58() !== session.owner) throw new Error('The selected sender changed. Preview again.');
+    const recipient = new PublicKey(session.request.recipient);
+    execution = { ...context, recipient, request: session.request, senderSolLamports: await context.connection.getBalance(context.owner, 'confirmed'),
+      plan: { chunkGroups: session.crewChunks, transactionCount: session.crewChunks.length, estimatedTotalLamports: session.estimatedCost } };
+    readCrew = crewReader(context.connection, context.config.rpcUrl, context.owner, recipient);
+  } else {
+    onProgress('Re-fetching balances and rebuilding the approved batch…');
+    execution = await prepareBatch(session.request);
+    if (planFingerprint(execution) !== session.fingerprint) {
+      throw new Error('The balance, recipient ATA state, or transaction split changed. Preview the batch again before signing.');
+    }
   }
   if (execution.senderSolLamports < execution.plan.estimatedTotalLamports) {
     throw new Error('The selected sender does not have enough SOL for the estimated fees and ATA rent.');
@@ -511,12 +544,18 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
     const groups = execution.plan.chunkGroups[index];
     const chunkNumber = index + 1;
     onProgress(`Preparing transaction ${chunkNumber} of ${execution.plan.transactionCount}…`);
-    const blockhash = await execution.connection.getLatestBlockhash('confirmed');
-    const transaction = new Transaction({ feePayer: execution.owner, recentBlockhash: blockhash.blockhash });
-    for (const group of groups) transaction.add(...group.instructions);
-
+    let blockhash;
     let signed;
     try {
+      // Re-read exactly the approved IDs after the previous chunk confirms.
+      const currentGroups = readCrew ? await readCrew(groups.map(group => group.id)) : groups;
+      blockhash = await execution.connection.getLatestBlockhash('confirmed');
+      const transaction = new Transaction({ feePayer: execution.owner, recentBlockhash: blockhash.blockhash });
+      for (const group of currentGroups) transaction.add(...group.instructions);
+      if (readCrew) {
+        onProgress(`Simulating crew transaction ${chunkNumber} of ${execution.plan.transactionCount}…`);
+        await simulateCrew(execution.connection, transaction);
+      }
       signed = await signPlannedTransaction(execution, transaction, ledgerPath, onProgress);
       ledgerPath = signed.ledgerPath || ledgerPath;
     } catch (error) {
@@ -525,7 +564,7 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
         status: 'failed',
         signature: '',
         tokens: groups.map((group) => group.name),
-        message: `Signing failed: ${error?.message || String(error)}`,
+        message: `Transaction preparation or signing failed: ${error?.message || String(error)}`,
       });
       break;
     }
@@ -547,7 +586,7 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
         index: chunkNumber,
         status: landed && ['confirmed', 'finalized'].includes(status.confirmationStatus)
           ? 'confirmed'
-          : deterministicFailure ? 'failed' : 'unknown',
+          : status?.err || (!landed && deterministicFailure) ? 'failed' : 'unknown',
         signature: expectedSignature,
         tokens: groups.map((group) => group.name),
         message: landed
@@ -602,6 +641,12 @@ function safeResult(handler) {
 }
 
 ipcMain.handle('batch:get-state', safeResult(getState));
+ipcMain.handle('batch:get-crew', safeResult(async (payload) => {
+  await requireValidAephiaKey();
+  const { config, owner } = await getProfileContext(payload.profileId);
+  const assets = await listCrew(config.rpcUrl, owner.toBase58());
+  return { ok: true, cards: assets.map(asset => ({ id: asset.id, name: cardName(asset) })) };
+}));
 ipcMain.handle('batch:get-balances', safeResult(async (payload) => {
   await requireValidAephiaKey();
   const result = await refreshBalances(payload.profileId);
