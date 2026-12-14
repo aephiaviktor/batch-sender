@@ -84,3 +84,46 @@ test('three nearby crew use one 1,202-byte packet; a fourth gets another simulat
   connection.simulateTransaction = async () => ({ value: { err: 'InvalidProof' } });
   await assert.rejects(planCrew(connection, owner, groups), /simulation failed/);
 });
+
+test('actual proof overlap repacks 17 and 18 selected cards without changing their IDs', async () => {
+  const { chunkInstructionGroups } = require('../lib/planner');
+  const sharedAt = [220, 220, 0, 221, 222, 223, 224, 225, 0, 0, 0, 0, 221, 222, 223, 224, 225, 0];
+  const selected = sharedAt.map((shared, i) => {
+    const { asset, proof } = fixture(i * 1234, 20 + i * 7, shared);
+    return crewGroup(owner, recipient, asset, proof, layout);
+  });
+  assert.deepEqual(chunkInstructionGroups(owner, selected).map(chunk => chunk.length), [3, 2, 2, 2, 2, 2, 2, 2, 1]);
+  const connection = { getLatestBlockhash: async () => ({ blockhash: key(5).toBase58() }),
+    getFeeForMessage: async () => ({ value: 5000 }),
+    simulateTransaction: async tx => {
+      assert.ok(tx.serialize().length <= 1232);
+      return { value: { err: null } };
+    } };
+  for (const count of [17, 18]) {
+    const cards = selected.slice(0, count);
+    const plan = await planCrew(connection, owner, cards);
+    assert.deepEqual(plan.chunkGroups.flat().map(g => g.id).sort(), cards.map(g => g.id).sort());
+    assert.equal(plan.transactionCount, 6);
+    assert.equal(plan.chunks.filter(c => c.tokens.length === 3).length, count === 17 ? 5 : 6);
+    assert.equal(plan.networkFeeLamports, 30000);
+  }
+});
+
+test('large selections match proof addresses across search windows and disjoint proofs stay in pairs', () => {
+  const { packCrew } = require('../lib/crew-packing');
+  const makeGroup = (i, shared) => {
+    const { asset, proof } = fixture(i * 1000, 20, shared);
+    for (let j = 0; j < (shared ? 4 : 5); j++) {
+      const bytes = Buffer.alloc(32);
+      bytes.writeUInt32LE(1000 + i * 5 + j);
+      proof.proof[j] = new PublicKey(bytes).toBase58();
+    }
+    return crewGroup(owner, recipient, asset, proof, layout);
+  };
+  const large = Array.from({ length: 36 }, (_, i) => makeGroup(i, i % 3 === 2 ? 0 : 100 + i % 18));
+  const result = packCrew(owner, large);
+  assert.deepEqual(result.map(chunk => chunk.length), Array(12).fill(3));
+  assert.deepEqual(result.flat().map(g => g.id).sort(), large.map(g => g.id).sort());
+  const distinct = large.map((_, i) => makeGroup(i, 0));
+  assert.deepEqual(packCrew(owner, distinct).map(chunk => chunk.length), Array(18).fill(2));
+});
