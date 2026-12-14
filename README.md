@@ -41,3 +41,9 @@ On Windows, after `npm ci` has been run once, double-click `launch-batch-sender.
 Double-click `create-desktop-shortcut.vbs` once to create a **Batch Sender** desktop shortcut with the Aephia app icon. The shortcut targets the terminal-free launcher and automatically uses the current checkout location.
 
 The in-app updater downloads the public `main` archive, applies it after Electron exits, and restarts the app. On Windows, it reuses the installed Electron runtime and dependencies when the dependency lockfile is unchanged. The installer writes `updater.log` in the app’s user data folder. The updater uses anonymous GitHub downloads.
+
+## Crew transfers
+
+In **Select assets → Crew**, enter a count, use **MAX**, or select individual cards by crew number. Open **Preview batch** to review the exact cards, destination, estimated SOL fee, and Ledger approval count. The configured Solana mainnet RPC must support DAS methods `getAssetsByOwner`, `getAsset`, and `getAssetProof`.
+
+Crew moves directly between wallets. The sender signs each transaction once. Batch Sender groups cards that share proof data, fits them to the transaction size limit, and simulates each group. Before each signature it checks ownership again and simulates fresh proofs for the same reviewed cards. After a partial send, check the per-transaction results before starting another batch.

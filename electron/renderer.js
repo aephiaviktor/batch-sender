@@ -1,6 +1,16 @@
 'use strict';
 
 const els = {
+  tokensTab: document.getElementById('tokens-tab'),
+  crewTab: document.getElementById('crew-tab'),
+  crewMode: document.getElementById('crew-mode'),
+  crewCount: document.getElementById('crew-count'),
+  crewMax: document.getElementById('crew-max'),
+  crewAvailable: document.getElementById('crew-available'),
+  crewRows: document.getElementById('crew-rows'),
+  crewControls: document.getElementById('crew-controls'),
+  crewTable: document.getElementById('crew-table'),
+  tokenTable: document.getElementById('token-table'),
   senderGrid: document.getElementById('sender-grid'),
   senderAddress: document.getElementById('sender-address'),
   copySender: document.getElementById('copy-sender-btn'),
@@ -56,6 +66,7 @@ const els = {
 
 const state = {
   profiles: [], recipients: [], balances: [], selectedProfileId: '', busy: false, configPath: '', rpcUrl: '',
+  assetType: 'tokens', crew: [], crewSelection: new Set(), crewLoaded: false, crewError: '',
   hotWallets: {}, currentPreview: null, walletKind: '',
   aephia: { configured: false, valid: false, message: 'Aephia API key is required.' },
 };
@@ -128,7 +139,7 @@ async function saveSettings() {
     els.settingsMessage.textContent = result?.message || 'Settings could not be saved.';
     return;
   }
-  applyState(result);
+  resetCrew(); state.balances = []; applyState(result);
   renderAuthGate();
   if (state.aephia.valid) els.settingsModal.hidden = true;
   renderProfiles();
@@ -220,8 +231,109 @@ function transferRows() {
   });
 }
 
+function crewCount() {
+  const count = els.crewMode.value === 'specific' ? state.crewSelection.size : Number(els.crewCount.value);
+  return Number.isSafeInteger(count) && count > 0 && count <= state.crew.length ? count : 0;
+}
+
+function resetCrew() {
+  state.crew = [];
+  state.crewSelection.clear();
+  state.crewLoaded = false;
+  state.crewError = '';
+  els.crewCount.value = '';
+}
+
+function renderCrew() {
+  const specific = els.crewMode.value === 'specific';
+  els.crewCount.hidden = specific;
+  els.crewMax.hidden = specific;
+  els.crewCount.max = state.crew.length;
+  els.crewAvailable.textContent = state.crewLoaded ? `${state.crew.length} available` : '';
+  els.crewRows.replaceChildren();
+  const query = els.search.value.trim().toLowerCase();
+  const cards = state.crew.filter(card => card.name.toLowerCase().includes(query) || card.id.toLowerCase().includes(query));
+  for (const card of cards) {
+    const row = els.crewRows.insertRow();
+    const label = document.createElement('label');
+    if (specific) {
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = state.crewSelection.has(card.id);
+      check.addEventListener('change', () => {
+        if (check.checked) state.crewSelection.add(card.id);
+        else state.crewSelection.delete(card.id);
+        updateActions();
+      });
+      label.appendChild(check);
+    }
+    label.append(card.name);
+    row.insertCell().appendChild(label);
+    const id = row.insertCell();
+    id.className = 'crew-id';
+    id.textContent = shortKey(card.id);
+    id.title = card.id;
+  }
+  if (!cards.length) {
+    const cell = els.crewRows.insertRow().insertCell();
+    cell.colSpan = 2;
+    cell.className = 'empty';
+    cell.textContent = state.crewError || (state.busy ? 'Loading crew…' : state.crew.length ? 'No matching crew.' : 'No transferable crew found.');
+  }
+  updateActions();
+}
+
+async function loadCrew() {
+  const profile = selectedProfile();
+  if (!profile?.configured) { resetCrew(); renderCrew(); return; }
+  state.busy = true;
+  state.crewError = '';
+  renderCrew();
+  let result;
+  try {
+    result = await window.batchSender.getCrew(profile.id);
+  } catch (error) {
+    result = { message: error.message };
+  }
+  state.busy = false;
+  state.crew = result?.ok ? result.cards : [];
+  state.crewLoaded = Boolean(result?.ok);
+  state.crewError = result?.ok ? '' : result?.message || 'Crew refresh failed.';
+  const available = new Set(state.crew.map(card => card.id));
+  state.crewSelection = new Set([...state.crewSelection].filter(id => available.has(id)));
+  renderCrew();
+}
+
+async function switchAssetType(type) {
+  if (state.busy || state.assetType === type) return;
+  state.assetType = type;
+  const crew = type === 'crew';
+  els.tokensTab.setAttribute('aria-pressed', String(!crew));
+  els.crewTab.setAttribute('aria-pressed', String(crew));
+  els.crewControls.hidden = els.crewTable.hidden = !crew;
+  els.tokenTable.hidden = crew;
+  els.search.placeholder = crew ? 'Find crew by number or ID' : 'Filter tokens';
+  els.search.value = crew ? state.crewQuery || '' : state.tokenQuery || '';
+  els.refresh.textContent = crew ? 'Refresh crew' : 'Refresh balances';
+  state.currentPreview = null;
+  if (crew && !state.crewLoaded) await loadCrew();
+  else if (crew) renderCrew();
+  else if (!state.balances.length) await loadBalances();
+  else updateActions();
+}
+
 function updateActions() {
   const profile = selectedProfile();
+  els.tokensTab.disabled = els.crewTab.disabled = state.busy;
+  if (state.assetType === 'crew') {
+    const count = crewCount();
+    els.preview.disabled = !profile?.configured || !els.recipient.value.trim() || !count || state.busy;
+    els.refresh.disabled = !profile?.configured || state.busy;
+    els.crewMax.disabled = !state.crew.length || state.busy;
+    els.status.textContent = state.busy ? 'Checking crew…' : state.crewError || (count
+      ? `${count} crew selected.` : els.crewMode.value === 'count' ? 'Enter the number of crew to send.' : 'Select crew cards to send.');
+    return;
+  }
   const ready = Boolean(profile?.configured && els.recipient.value.trim() && transferRows().length && !state.busy);
   els.preview.disabled = !ready;
   els.refresh.disabled = !profile?.configured || state.busy;
@@ -296,6 +408,7 @@ function renderBalances() {
 }
 
 async function loadBalances() {
+  if (state.assetType === 'crew') return loadCrew();
   const profile = selectedProfile();
   if (!profile?.configured) {
     state.balances = [];
@@ -324,6 +437,8 @@ async function loadBalances() {
 }
 
 async function selectProfile(profileId) {
+  if (state.busy) return;
+  resetCrew();
   state.selectedProfileId = profileId;
   state.balances = [];
   renderProfiles();
@@ -354,6 +469,15 @@ function appendReviewRows(container, title, entries) {
 
 function showPreview(result) {
   els.previewContent.replaceChildren();
+  const crew = result.assetType === 'crew';
+  if (crew) {
+    const count = result.plan.transactionCount;
+    const heading = document.createElement('h3');
+    heading.className = 'crew-summary';
+    heading.textContent = `${result.transfers.length} crew → ${count} transaction${count === 1 ? '' : 's'}`
+      + (result.sender.kind === 'ledger' ? ` → ${count} Ledger approval${count === 1 ? '' : 's'}` : '');
+    els.previewContent.appendChild(heading);
+  }
   const details = document.createElement('dl');
   details.className = 'review-grid';
   for (const [label, value] of [
@@ -374,10 +498,10 @@ function showPreview(result) {
 
   appendReviewRows(els.previewContent, 'Transfers', result.transfers.map((transfer) => [
     transfer.name,
-    formatAmount(transfer.displayAmount),
+    crew ? transfer.key : formatAmount(transfer.displayAmount),
   ]));
 
-  appendReviewRows(
+  if (!crew) appendReviewRows(
     els.previewContent,
     'Recipient token accounts',
     result.plan.ataCreations.length
@@ -422,6 +546,7 @@ function renderSendResult(result) {
   ]]);
   appendReviewRows(els.previewContent, 'Transaction results', result.results.flatMap((row) => [
     [`Transaction ${row.index}: ${row.status}`, row.signature || 'No signature'],
+    ...(state.currentPreview?.assetType === 'crew' ? [[`Crew in transaction ${row.index}`, row.tokens.join(', ')]] : []),
     [`Transaction ${row.index} details`, row.message || 'No additional details'],
   ]));
   if (result.remainingCount) {
@@ -458,7 +583,10 @@ async function sendPreviewedBatch() {
   }
   renderSendResult(result);
   els.status.textContent = result.status === 'confirmed' ? 'Batch confirmed.' : 'Batch completed with an issue.';
-  if (result.results.some((row) => row.status === 'confirmed')) await loadBalances();
+  if (result.results.some((row) => row.status === 'confirmed')) {
+    if (state.assetType === 'crew') resetCrew();
+    await loadBalances();
+  }
 }
 
 async function preview() {
@@ -468,7 +596,8 @@ async function preview() {
   const result = await window.batchSender.preview({
     profileId: state.selectedProfileId,
     recipient: els.recipient.value.trim(),
-    transfers: transferRows(),
+    ...(state.assetType === 'crew' ? { assetType: 'crew', ...(els.crewMode.value === 'specific'
+      ? { crewIds: [...state.crewSelection] } : { crewCount: crewCount() }) } : { transfers: transferRows() }),
   });
   state.busy = false;
   if (!result?.ok) {
@@ -550,7 +679,7 @@ els.removeWallet.addEventListener('click', async () => {
   if (!wallet || state.busy || !window.confirm(`Remove ${wallet.name}?${wallet.kind === 'hot-wallet' ? ' Its encrypted secret key will also be deleted.' : ''}`)) return;
   const result = await window.batchSender.removeWallet(wallet.id, true);
   if (!result?.ok) { els.status.textContent = result?.message || 'Wallet could not be removed.'; return; }
-  applyState(result); state.balances = []; renderProfiles(); renderBalances(); updateActions();
+  resetCrew(); applyState(result); state.balances = []; renderProfiles(); renderBalances(); await loadBalances();
 });
 els.chooseLedger.addEventListener('click', () => chooseWalletKind('ledger'));
 els.chooseHot.addEventListener('click', () => chooseWalletKind('hot-wallet'));
@@ -569,8 +698,18 @@ els.recipientSelect.addEventListener('change', () => {
 els.recipient.addEventListener('input', updateActions);
 els.saveRecipient.addEventListener('change', () => { els.recipientLabel.hidden = !els.saveRecipient.checked; updateActions(); });
 els.recipientLabel.addEventListener('input', updateActions);
-els.search.addEventListener('input', renderBalances);
-els.clear.addEventListener('click', () => { els.tokenRows.querySelectorAll('input[data-key]').forEach((input) => { input.value = ''; }); updateActions(); });
+els.tokensTab.addEventListener('click', () => switchAssetType('tokens'));
+els.crewTab.addEventListener('click', () => switchAssetType('crew'));
+els.crewMode.addEventListener('change', renderCrew);
+els.crewCount.addEventListener('input', updateActions);
+els.crewMax.addEventListener('click', () => { els.crewCount.value = state.crew.length; updateActions(); });
+els.search.addEventListener('input', () => {
+  if (state.assetType === 'crew') { state.crewQuery = els.search.value; renderCrew(); }
+  else { state.tokenQuery = els.search.value; renderBalances(); }
+});
+els.clear.addEventListener('click', () => {
+  if (state.assetType === 'crew') { state.crewSelection.clear(); els.crewCount.value = ''; renderCrew(); return; }
+  els.tokenRows.querySelectorAll('input[data-key]').forEach((input) => { input.value = ''; }); updateActions(); });
 els.preview.addEventListener('click', preview);
 els.confirmSend.addEventListener('click', sendPreviewedBatch);
 for (const button of [els.closePreview, els.cancelPreview]) button.addEventListener('click', () => {

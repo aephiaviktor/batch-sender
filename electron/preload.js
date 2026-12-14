@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('batchSender', Object.freeze({
   getState: () => ipcRenderer.invoke('batch:get-state'),
+  getCrew: (profileId) => ipcRenderer.invoke('batch:get-crew', { profileId }),
   getBalances: (profileId) => ipcRenderer.invoke('batch:get-balances', { profileId }),
   saveRecipient: (payload) => ipcRenderer.invoke('batch:save-recipient', payload),
   saveSettings: (payload) => ipcRenderer.invoke('batch:save-settings', payload),
