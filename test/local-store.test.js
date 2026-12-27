@@ -50,3 +50,16 @@ test('rejects invalid RPC URLs and wallet addresses', async (t) => {
   await assert.rejects(() => savePublicConfig(directory, { rpcUrl: 'file:///secret' }), /http:\/\//);
   await assert.rejects(() => savePublicConfig(directory, { rpcUrl: 'https://rpc.test', wallets: [{ id: 'x', name: 'Bad', kind: 'ledger', address: 'nope' }] }), /valid Solana wallet/);
 });
+
+test('RPC credentials survive wallet updates without plaintext in config', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rpc-storage-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const storage = { isEncryptionAvailable: () => true, encryptString: x => Buffer.from(x), decryptString: x => x.toString() };
+  const urls = { rpcUrl: 'https://main.test', rpcFallback1: 'https://one.test', rpcFallback2: 'https://two.test/?api-key=private' };
+  await savePublicConfig(dir, urls, storage);
+  await addWallet(dir, { id: 'key', name: 'Wallet', kind: 'ledger', address: Keypair.generate().publicKey.toBase58() });
+  const raw = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
+  assert.doesNotMatch(raw, /private|main\.test|one\.test/);
+  const loaded = await loadPublicConfig(dir, storage);
+  for (const [key, url] of Object.entries(urls)) assert.equal(loaded[key], url);
+});

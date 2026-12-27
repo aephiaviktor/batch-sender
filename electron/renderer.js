@@ -37,6 +37,8 @@ const els = {
   cancelSettings: document.getElementById('cancel-settings-btn'),
   saveSettings: document.getElementById('save-settings-btn'),
   settingsMessage: document.getElementById('settings-message'),
+  rpcOne: document.getElementById('rpc-one'),
+  rpcTwo: document.getElementById('rpc-two'),
   settingsRpc: document.getElementById('settings-rpc'),
   settingsAephiaKey: document.getElementById('settings-aephia-key'),
   removeWallet: document.getElementById('remove-wallet-btn'),
@@ -88,7 +90,19 @@ function selectedProfile() {
   return state.profiles.find((profile) => profile.id === state.selectedProfileId) || null;
 }
 
+async function refreshRoute() {
+  const info = document.getElementById('route-info');
+  try {
+    const { active, lastSwitch } = await window.batchSender.rpcStatus();
+    info.textContent = lastSwitch ? [active || 'Unavailable', lastSwitch.reason, new Date(lastSwitch.at).toLocaleString()].join(' · ') : 'Awaiting first RPC request';
+  } catch { info.textContent = 'RPC status unavailable'; }
+}
+setInterval(() => { if (!els.settingsModal.hidden) void refreshRoute(); }, 5000);
+
 function openSettings() {
+  void refreshRoute();
+  els.rpcOne.value = state.rpcFallback1 || '';
+  els.rpcTwo.value = state.rpcFallback2 || '';
   els.settingsRpc.value = state.rpcUrl || '';
   els.settingsAephiaKey.value = '';
   els.settingsAephiaKey.placeholder = state.aephia.configured
@@ -103,6 +117,7 @@ function openSettings() {
 function setSensitiveVisible(visible) {
   els.settingsGrid.classList.toggle('sensitive-hidden', !visible);
   els.settingsAephiaKey.type = visible ? 'text' : 'password';
+  els.rpcOne.type = els.rpcTwo.type = visible ? 'url' : 'password';
   els.settingsRpc.type = visible ? 'url' : 'password';
   els.toggleSensitive.textContent = visible ? 'Hide sensitive' : 'Show sensitive';
   els.toggleSensitive.dataset.visible = String(visible);
@@ -130,7 +145,7 @@ async function saveSettings() {
   els.settingsMessage.hidden = false;
   els.settingsMessage.classList.remove('error');
   els.settingsMessage.textContent = 'Validating and saving settings…';
-  const result = await window.batchSender.saveSettings({ rpcUrl: els.settingsRpc.value, aephiaApiKey: els.settingsAephiaKey.value });
+  const result = await window.batchSender.saveSettings({ rpcUrl: els.settingsRpc.value, rpcFallback1: els.rpcOne.value, rpcFallback2: els.rpcTwo.value, aephiaApiKey: els.settingsAephiaKey.value });
   state.busy = false;
   els.saveSettings.disabled = false;
   els.settingsAephiaKey.value = '';
@@ -151,6 +166,8 @@ async function saveSettings() {
 function applyState(result) {
   state.profiles = result.profiles || [];
   state.hotWallets = result.hotWallets || {};
+  state.rpcFallback1 = result.rpcFallback1;
+  state.rpcFallback2 = result.rpcFallback2;
   state.rpcUrl = result.rpcUrl || '';
   state.aephia = result.aephia || state.aephia;
   state.configPath = result.configPath || state.configPath;
@@ -428,8 +445,8 @@ async function loadBalances() {
     els.status.textContent = result?.message || 'Balance refresh failed.';
   } else {
     state.balances = result.balances || [];
-    const rpcNotice = result.rpc?.source === 'public-fallback'
-      ? ` Public RPC fallback active: ${result.rpc.reason || 'configured RPC unavailable or stale'}`
+    const rpcNotice = result.rpc?.source?.startsWith('Fallback')
+      ? ` ${result.rpc.source} active: ${result.rpc.reason || 'configured RPC unavailable'}`
       : ' Configured RPC active.';
     els.status.textContent = `Loaded ${state.balances.length} eligible balance${state.balances.length === 1 ? '' : 's'}.${rpcNotice}`;
   }
@@ -485,7 +502,7 @@ function showPreview(result) {
     ['Sender address', result.sender.address],
     ['Recipient', result.recipient],
     ['Fee payer', result.feePayer],
-    ['RPC route', result.rpc?.source === 'public-fallback' ? 'Public RPC fallback' : 'Configured RPC'],
+    ['RPC route', result.rpc?.source || 'Main'],
     ['Transactions', String(result.plan.transactionCount)],
     ['Instructions', String(result.plan.instructionCount)],
     ['Estimated cost', formatSol(result.plan.estimatedTotalLamports)],
@@ -518,8 +535,8 @@ function showPreview(result) {
 
   const signerReady = result.sender.kind === 'ledger' || Boolean(state.hotWallets[result.sender.id]?.configured);
   els.previewNotice.classList.toggle('error', !result.plan.hasEnoughSol || !signerReady);
-  const rpcNotice = result.rpc?.source === 'public-fallback'
-    ? ` Public RPC fallback is active because: ${result.rpc.reason || 'the configured RPC was unavailable or stale'}`
+  const rpcNotice = result.rpc?.source?.startsWith('Fallback')
+    ? ` ${result.rpc.source} is active because: ${result.rpc.reason || 'the configured RPC was unavailable'}`
     : '';
   els.previewNotice.textContent = !signerReady
     ? 'The selected hot wallet has no protected secret key.'
@@ -541,7 +558,7 @@ function renderSendResult(result) {
   heading.className = result.status === 'confirmed' ? 'result-confirmed' : 'result-failed';
   els.previewContent.appendChild(heading);
   appendReviewRows(els.previewContent, 'RPC route', [[
-    result.rpc?.source === 'public-fallback' ? 'Public RPC fallback' : 'Configured RPC',
+    result.rpc?.source || 'Main',
     result.rpc?.reason || 'Active',
   ]]);
   appendReviewRows(els.previewContent, 'Transaction results', result.results.flatMap((row) => [

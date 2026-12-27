@@ -102,7 +102,7 @@ function publicProfileState(config, hotWallets = {}) {
 
 async function getState() {
   const userDataPath = app.getPath('userData');
-  const config = await loadPublicConfig(userDataPath);
+  const config = await loadPublicConfig(userDataPath, safeStorage);
   const hotWallets = await getHotWalletStatuses(userDataPath);
   const aephia = await getAephiaStatus();
   return {
@@ -112,6 +112,8 @@ async function getState() {
     recipients: await loadRecipients(userDataPath),
     hotWallets,
     rpcUrl: config.rpcUrl,
+    rpcFallback1: config.rpcFallback1,
+    rpcFallback2: config.rpcFallback2,
     rpcConfigured: Boolean(config.rpcUrl),
     configPath: path.join(userDataPath, 'config.json'),
     aephia,
@@ -295,7 +297,7 @@ async function deleteWallet(payload) {
 }
 
 async function getProfileContext(profileId) {
-  const config = await loadPublicConfig(app.getPath('userData'));
+  const config = await loadPublicConfig(app.getPath('userData'), safeStorage);
   const profile = getSenderProfile(config.wallets, String(profileId || ''));
   if (!profile) throw new Error('Unknown sender wallet.');
   let owner;
@@ -304,8 +306,8 @@ async function getProfileContext(profileId) {
   } catch {
     throw new Error(`${profile.name} public address is invalid.`);
   }
-  const rpc = await chooseRpcConnection({ rpcUrl: config.rpcUrl, createConnection });
-  return { profile, config, owner, connection: rpc.connection, rpc };
+  const rpc = await chooseRpcConnection({ ...config, createConnection });
+  return { profile, config: { ...config, crewRpc: rpc.routedFetch || config.rpcUrl }, owner, connection: rpc.connection, rpc };
 }
 
 async function refreshBalances(profileId) {
@@ -363,9 +365,9 @@ async function prepareBatch(rawPayload) {
   if (request.assetType === 'crew') {
     const { listCrew, selectCrew, crewReader, planCrew } = loadCrew();
     if (!PublicKey.isOnCurve(recipient.toBytes())) throw new Error('Choose a recipient wallet address for the crew.');
-    const inventory = await listCrew(config.rpcUrl, owner.toBase58());
+    const inventory = await listCrew(config.crewRpc, owner.toBase58());
     const selected = selectCrew(inventory, request);
-    const groups = await crewReader(connection, config.rpcUrl, owner, recipient)(selected);
+    const groups = await crewReader(connection, config.crewRpc, owner, recipient)(selected);
     const plan = await planCrew(connection, owner, groups);
     const transfers = groups.map(group => ({ key: group.id, name: group.name, displayAmount: '1' }));
     const senderSolLamports = await connection.getBalance(owner, 'confirmed');
@@ -535,7 +537,7 @@ async function sendPreviewedBatch(payload, onProgress = () => undefined) {
     const recipient = new PublicKey(session.request.recipient);
     execution = { ...context, recipient, request: session.request, senderSolLamports: await context.connection.getBalance(context.owner, 'confirmed'),
       plan: { chunkGroups: session.crewChunks, transactionCount: session.crewChunks.length, estimatedTotalLamports: session.estimatedCost } };
-    readCrew = loadCrew().crewReader(context.connection, context.config.rpcUrl, context.owner, recipient);
+    readCrew = loadCrew().crewReader(context.connection, context.config.crewRpc, context.owner, recipient);
   } else {
     onProgress('Re-fetching balances and rebuilding the approved batch…');
     execution = await prepareBatch(session.request);
@@ -653,12 +655,13 @@ function safeResult(handler) {
   };
 }
 
+ipcMain.handle('batch:rpc-status', () => require('../lib/rpc-fallback').status());
 ipcMain.handle('batch:get-state', safeResult(getState));
 ipcMain.handle('batch:get-crew', safeResult(async (payload) => {
   const { cardName, listCrew } = loadCrew();
   await requireValidAephiaKey();
   const { config, owner } = await getProfileContext(payload.profileId);
-  const assets = await listCrew(config.rpcUrl, owner.toBase58());
+  const assets = await listCrew(config.crewRpc, owner.toBase58());
   return { ok: true, cards: assets.map(asset => ({ id: asset.id, name: cardName(asset) })) };
 }));
 ipcMain.handle('batch:get-balances', safeResult(async (payload) => {
@@ -675,7 +678,8 @@ ipcMain.handle('batch:save-recipient', safeResult(async (payload) => ({
   recipients: await saveRecipient(app.getPath('userData'), payload),
 })));
 ipcMain.handle('batch:save-settings', safeResult(async (payload) => {
-  await savePublicConfig(app.getPath('userData'), payload);
+  await savePublicConfig(app.getPath('userData'), payload, safeStorage);
+  require('../lib/rpc-fallback').reset();
   if (String(payload?.aephiaApiKey || '').trim()) {
     await saveAephiaKey(app.getPath('userData'), safeStorage, payload.aephiaApiKey);
   }

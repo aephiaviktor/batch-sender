@@ -104,7 +104,10 @@
       <p class="subtitle settings-intro">Shared app settings are stored locally. Add and manage sender wallets from the main window.</p>
       <div class="settings-grid sensitive-hidden" id="settings-grid">
         <label class="settings-wide"><span>Aephia API key</span><input class="sensitive-field" id="settings-aephia-key" type="password" autocomplete="off" spellcheck="false" placeholder="Enter a new key or leave blank to keep the saved key"></label>
-        <label class="settings-wide"><span>Solana RPC URL</span><input class="sensitive-field" id="settings-rpc" type="password" spellcheck="false" placeholder="https://…"></label>
+        <label class="settings-wide"><span>Main Solana RPC URL</span><input class="sensitive-field" id="settings-rpc" type="password" spellcheck="false" placeholder="https://…"></label>
+        <label class="settings-wide"><span>Fallback 1</span><input class="sensitive-field" id="rpc-one" type="password" spellcheck="false" placeholder="Optional RPC URL"></label>
+        <label class="settings-wide"><span>Fallback 2</span><input class="sensitive-field" id="rpc-two" type="password" spellcheck="false" placeholder="Optional RPC URL"></label>
+        <small class="settings-wide" id="route-info"></small>
       </div>
       <p class="subtitle settings-intro ledger-note">Wallets are added and managed from the Select sender section. Secret keys never enter the renderer after import.</p>
       <p id="settings-message" class="notice" hidden></p>
